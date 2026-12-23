@@ -1,0 +1,96 @@
+import "std/test" as t
+import "std/fs" as fs
+import "std/str" as str
+import "std/process" as proc
+
+def test_hlgrep_literal_regex_and_flags() -> Void
+  ws = "#{fs.temp_dir()}/hlgrep_test_#{proc.c_getpid()}"
+  _ = fs.remove_all(ws)
+  t.assert(fs.mkdir_all("#{ws}/sub"), "create test tree")
+  defer fs.remove_all(ws)
+
+  t.assert(fs.write_file("#{ws}/a.txt", "alpha beta gamma\nERROR: disk full at 12:34\nAlpha delta\nfoobar baz\n"), "write a.txt")
+  t.assert(fs.write_file("#{ws}/sub/b.log", "info ok\nERROR: timeout 504\nwarn 99\n"), "write b.log")
+  t.assert(fs.write_file("#{ws}/.secret", "ERROR: hidden line\n"), "write .secret")
+
+  # 1. Literal search with line numbers
+  match proc.capture("./build/hlgrep", ["-F", "ERROR:", "#{ws}/a.txt"])
+  when .ok(o1)
+    t.assert_eq(o1.status.to_i64, 0, "literal match exits 0")
+    t.assert(str.contains(o1.stdout, "2:ERROR: disk full at 12:34"), "prints line number and line")
+  when .err(e)
+    t.assert(false, e)
+  end
+
+  # 2. Case-insensitive (-i)
+  match proc.capture("./build/hlgrep", ["-i", "-c", "alpha", "#{ws}/a.txt"])
+  when .ok(o2)
+    t.assert_eq(o2.status.to_i64, 0, "-i -c exits 0")
+    t.assert(str.contains(o2.stdout, "2"), "matches both alpha and Alpha")
+  when .err(e)
+    t.assert(false, e)
+  end
+
+  # 3. Word boundary (-w)
+  match proc.capture("./build/hlgrep", ["-w", "-c", "foo", "#{ws}/a.txt"])
+  when .ok(o3)
+    t.assert_eq(o3.status.to_i64, 1, "-w rejects foobar for foo")
+  when .err(e)
+    t.assert(false, e)
+  end
+
+  match proc.capture("./build/hlgrep", ["-w", "-c", "foobar", "#{ws}/a.txt"])
+  when .ok(o3b)
+    t.assert_eq(o3b.status.to_i64, 0, "-w matches exact foobar")
+  when .err(e)
+    t.assert(false, e)
+  end
+
+  # 4. Regex with required literal + digits
+  match proc.capture("./build/hlgrep", ["ERROR: .*[0-9][0-9]", "#{ws}"])
+  when .ok(o4)
+    t.assert_eq(o4.status.to_i64, 0, "regex search exits 0")
+    t.assert(str.contains(o4.stdout, "a.txt:2:ERROR: disk full"), "matches a.txt")
+    t.assert(str.contains(o4.stdout, "b.log:2:ERROR: timeout 504"), "matches sub/b.log")
+    t.assert(!str.contains(o4.stdout, ".secret"), "skips hidden files by default")
+  when .err(e)
+    t.assert(false, e)
+  end
+
+  # 5. Hidden files with -.
+  match proc.capture("./build/hlgrep", ["-.", "-l", "hidden", "#{ws}"])
+  when .ok(o5)
+    t.assert_eq(o5.status.to_i64, 0, "-. finds hidden file")
+    t.assert(str.contains(o5.stdout, ".secret"), "reports .secret path")
+  when .err(e)
+    t.assert(false, e)
+  end
+
+  # 6. Glob filter (-g)
+  match proc.capture("./build/hlgrep", ["-g", "*.log", "-l", "ERROR:", "#{ws}"])
+  when .ok(o6)
+    t.assert_eq(o6.status.to_i64, 0, "-g *.log exits 0")
+    t.assert(str.contains(o6.stdout, "b.log"), "includes b.log")
+    t.assert(!str.contains(o6.stdout, "a.txt"), "excludes a.txt")
+  when .err(e)
+    t.assert(false, e)
+  end
+
+  # 7. Alternation regex (no single literal prefix)
+  match proc.capture("./build/hlgrep", ["-c", "gamma|timeout", "#{ws}/a.txt"])
+  when .ok(o7)
+    t.assert_eq(o7.status.to_i64, 0, "alternation matches")
+    t.assert(str.contains(o7.stdout, "1"), "alternation count")
+  when .err(e)
+    t.assert(false, e)
+  end
+
+  # 8. Invert match (-v)
+  match proc.capture("./build/hlgrep", ["-v", "-c", "ERROR:", "#{ws}/a.txt"])
+  when .ok(o8)
+    t.assert_eq(o8.status.to_i64, 0, "-v exits 0")
+    t.assert(str.contains(o8.stdout, "3"), "3 non-ERROR lines")
+  when .err(e)
+    t.assert(false, e)
+  end
+end

@@ -1,0 +1,2145 @@
+# hlgrep — Pure-H (@[nogc], --no-gc) ripgrep-compatible multi-threaded search utility.
+# Uses Simd[U8, 32] vectorized literal/newline scanning, a linear-time Thompson NFA
+# regex engine with required-literal SIMD prefiltering, mmap sequential I/O, and
+# a lock-free work-queue pthread pool.
+
+@[nogc] extern "C" def hl_argc() -> I32 = "hl_argc"
+@[nogc] extern "C" def hl_argv(idx: I32) -> Ptr[U8] = "hl_argv"
+
+@[nogc] extern "C" def c_malloc(n: Usize) -> Ptr[U8]? = "malloc"
+@[nogc] extern "C" def c_realloc_v(p: Ptr[Void]?, n: Usize) -> Ptr[Void]? = "realloc"
+@[nogc] extern "C" def c_free(p: Ptr[U8]?) -> Void = "free"
+@[nogc] extern "C" def c_memcpy(dst: Ptr[U8], src: Ptr[U8], n: Usize) -> Ptr[U8] = "memcpy"
+@[nogc] extern "C" def c_memcmp(a: Ptr[U8], b: Ptr[U8], n: Usize) -> I32 = "memcmp"
+@[nogc] extern "C" def c_strlen(s: Ptr[U8]) -> Usize = "strlen"
+
+@[nogc] extern "C" def c_open(path: Ptr[U8], flags: I32, mode: I32) -> I32 = "open"
+@[nogc] extern "C" def c_close(fd: I32) -> I32 = "close"
+@[nogc] extern "C" def c_read(fd: I32, buf: Ptr[U8], n: Usize) -> Isize = "read"
+@[nogc] extern "C" def c_write(fd: I32, buf: Ptr[U8], n: Usize) -> Isize = "write"
+@[nogc] extern "C" def c_lseek(fd: I32, off: I64, whence: I32) -> I64 = "lseek"
+@[nogc] extern "C" def c_isatty(fd: I32) -> I32 = "isatty"
+@[nogc] extern "C" def c_sysconf(name: I32) -> I64 = "sysconf"
+
+@[nogc] extern "C" def c_mmap(addr: Ptr[Void]?, len: Usize, prot: I32, flags: I32, fd: I32, off: I64) -> Ptr[U8] = "mmap"
+@[nogc] extern "C" def c_munmap(addr: Ptr[U8], len: Usize) -> I32 = "munmap"
+@[nogc] extern "C" def c_madvise(addr: Ptr[U8], len: Usize, adv: I32) -> I32 = "madvise"
+
+@[nogc] extern "C" def c_opendir(path: Ptr[U8]) -> Ptr[Void]? = "opendir"
+@[nogc] extern "C" def c_readdir(dirp: Ptr[Void]) -> Ptr[U8]? = "readdir"
+@[nogc] extern "C" def c_closedir(dirp: Ptr[Void]) -> I32 = "closedir"
+
+@[nogc] extern "C" def c_pthread_create(tid: Ptr[U64], attr: Ptr[Void]?, start_fn: @[nogc] Fn(Ptr[Void]?) -> Ptr[Void]?, arg: Ptr[Void]?) -> I32 = "pthread_create"
+@[nogc] extern "C" def c_pthread_join(tid: U64, ret: Ptr[Ptr[Void]?]?) -> I32 = "pthread_join"
+@[nogc] extern "C" def c_pthread_mutex_lock(m: Ptr[U64]) -> I32 = "pthread_mutex_lock"
+@[nogc] extern "C" def c_pthread_mutex_unlock(m: Ptr[U64]) -> I32 = "pthread_mutex_unlock"
+
+const hlgrep_version: Ptr[U8] = "hlgrep 0.1.0 (H --no-gc Simd[U8, 32])\n"
+
+# POSIX constants (Linux x86_64/arm64)
+const prot_read: I32 = 1
+const map_private: I32 = 2
+const madv_sequential: I32 = 2
+const seek_end: I32 = 2
+const sc_nproc_onln: I32 = 84
+const dt_dir: U8 = 4
+const dt_reg: U8 = 8
+const dt_lnk: U8 = 10
+
+# -------------------- Low-level @[nogc] helpers --------------------
+
+@[nogc]
+priv def cstr_eq(a: Ptr[U8], b: Ptr[U8]) -> Bool
+  i: Usize = 0
+  while true
+    ca = a[i]
+    cb = b[i]
+    if ca != cb
+      return false
+    end
+    if ca == 0
+      return true
+    end
+    i += 1
+  end
+  false
+end
+
+@[nogc]
+priv def cstr_starts_with(a: Ptr[U8], pre: Ptr[U8]) -> Bool
+  i: Usize = 0
+  while pre[i] != 0
+    if a[i] != pre[i]
+      return false
+    end
+    i += 1
+  end
+  true
+end
+
+@[nogc]
+priv def ascii_lower(b: U8) -> U8
+  if b >= 65 and b <= 90
+    return b + 32
+  end
+  b
+end
+
+@[nogc]
+priv def ascii_upper(b: U8) -> U8
+  if b >= 97 and b <= 122
+    return b - 32
+  end
+  b
+end
+
+@[nogc]
+priv def is_word_byte(b: U8) -> Bool
+  (b >= 48 and b <= 57) or (b >= 65 and b <= 90) or (b >= 97 and b <= 122) or b == 95
+end
+
+@[nogc]
+priv def is_space_byte(b: U8) -> Bool
+  b == 32 or b == 9 or b == 10 or b == 13 or b == 11 or b == 12
+end
+
+@[nogc]
+priv def parse_i32(s: Ptr[U8]) -> I32
+  acc: I32 = 0
+  i: Usize = 0
+  while s[i] >= 48 and s[i] <= 57
+    acc = acc * 10 + (s[i] - 48).to_i32
+    i += 1
+  end
+  acc
+end
+
+@[nogc]
+priv def write_all(fd: I32, buf: Ptr[U8], n: Usize) -> Void
+  off: Usize = 0
+  while off < n
+    w = c_write(fd, &buf[off], n - off)
+    if w <= 0
+      return
+    end
+    off += w.to_usize
+  end
+end
+
+@[nogc]
+priv def write_cstr(fd: I32, s: Ptr[U8]) -> Void
+  write_all(fd, s, c_strlen(s))
+end
+
+# -------------------- Growable byte buffer (@[nogc]) --------------------
+
+@[nogc]
+priv def bytebuf_init(initial_cap: Usize) -> ByteBuf
+  p = c_malloc(initial_cap)
+  ByteBuf.new(p, 0, initial_cap)
+end
+
+struct ByteBuf
+  data: Ptr[U8]?
+  len: Usize
+  cap: Usize
+
+  @[nogc]
+  mut def destroy() -> Void
+    p = @data
+    if p != nil
+      c_free(p)
+      @data = nil
+    end
+    @len = 0
+    @cap = 0
+  end
+
+  @[nogc]
+  mut def reserve(extra: Usize) -> Bool
+    need = @len + extra
+    if need <= @cap and @data != nil
+      return true
+    end
+    ncap = @cap
+    if ncap < 4096
+      ncap = 4096
+    end
+    while ncap < need
+      ncap = ncap * 2
+    end
+    np = c_realloc_v(bitcast[Ptr[Void]?](@data), ncap)
+    if np == nil
+      return false
+    end
+    @data = bitcast[Ptr[U8]?](np)
+    @cap = ncap
+    true
+  end
+
+  @[nogc]
+  mut def push_byte(b: U8) -> Void
+    if !self.reserve(1)
+      return
+    end
+    p = @data
+    if p != nil
+      p[@len] = b
+      @len += 1
+    end
+  end
+
+  @[nogc]
+  mut def push_bytes(src: Ptr[U8], n: Usize) -> Void
+    if n == 0
+      return
+    end
+    if !self.reserve(n)
+      return
+    end
+    p = @data
+    if p != nil
+      _ = c_memcpy(&p[@len], src, n)
+      @len += n
+    end
+  end
+
+  @[nogc]
+  mut def push_cstr(s: Ptr[U8]) -> Void
+    self.push_bytes(s, c_strlen(s))
+  end
+
+  @[nogc]
+  mut def push_u64(v: U64) -> Void
+    tmp = StaticArray[U8, 24].zero()
+    idx: I32 = 23
+    cur = v
+    if cur == 0
+      self.push_byte(48)
+      return
+    end
+    while cur > 0 and idx >= 0
+      tmp[idx] = (48 + (cur % 10)).to_u8
+      cur = cur / 10
+      idx -= 1
+    end
+    start = (idx + 1).to_usize
+    self.push_bytes(&tmp[start], 24 - start)
+  end
+
+  @[nogc]
+  mut def flush_fd(fd: I32, mtx: Ptr[U64]?) -> Void
+    if @len == 0
+      return
+    end
+    p = @data
+    if p != nil
+      if mtx != nil
+        _ = c_pthread_mutex_lock(mtx)
+      end
+      write_all(fd, p, @len)
+      if mtx != nil
+        _ = c_pthread_mutex_unlock(mtx)
+      end
+    end
+    @len = 0
+  end
+end
+
+# -------------------- Bit operations & Simd[U8, 32] core --------------------
+
+@[nogc]
+priv def ctz64(x: U64) -> Usize
+  if x == 0
+    return 64
+  end
+  n: Usize = 0
+  v = x
+  if (v & 0xFFFFFFFF) == 0
+    n += 32
+    v = v >> 32
+  end
+  if (v & 0xFFFF) == 0
+    n += 16
+    v = v >> 16
+  end
+  if (v & 0xFF) == 0
+    n += 8
+    v = v >> 8
+  end
+  if (v & 0xF) == 0
+    n += 4
+    v = v >> 4
+  end
+  if (v & 0x3) == 0
+    n += 2
+    v = v >> 2
+  end
+  if (v & 1) == 0
+    n += 1
+  end
+  n
+end
+
+@[nogc]
+priv def popcnt32(x: U64) -> Usize
+  v = x & 0xFFFFFFFF
+  v = v - ((v >> 1) & 0x55555555)
+  v = (v & 0x33333333) + ((v >> 2) & 0x33333333)
+  (((v + (v >> 4)) & 0x0F0F0F0F) * 0x01010101 >> 24).to_usize
+end
+
+@[nogc]
+@[export("hlgrep_find_byte_simd")]
+def find_byte_simd(buf: Ptr[U8], len: Usize, start: Usize, needle: U8) -> Isize
+  i = start
+  v_needle = Simd[U8, 32].splat(needle)
+  while i + 32 <= len
+    chunk = Simd[U8, 32].load(&buf[i])
+    mask = (chunk == v_needle).bitmask()
+    if mask != 0
+      return (i + ctz64(mask)).to_isize
+    end
+    i += 32
+  end
+  while i < len
+    if buf[i] == needle
+      return i.to_isize
+    end
+    i += 1
+  end
+  -1
+end
+
+@[nogc]
+priv def rfind_newline_simd(buf: Ptr[U8], pos: Usize) -> Usize
+  i = pos
+  v_nl = Simd[U8, 32].splat(10)
+  while i >= 32
+    base = i - 32
+    chunk = Simd[U8, 32].load(&buf[base])
+    mask = (chunk == v_nl).bitmask()
+    if mask != 0
+      # Find highest set bit in 32-bit mask
+      k: Usize = 31
+      while true
+        if ((mask >> k.to_u64) & 1) != 0
+          return base + k + 1
+        end
+        if k == 0
+          break
+        end
+        k -= 1
+      end
+    end
+    i = base
+  end
+  while i > 0
+    if buf[i - 1] == 10
+      return i
+    end
+    i -= 1
+  end
+  0
+end
+
+@[nogc]
+@[export("hlgrep_count_newlines_simd")]
+def count_newlines_simd(buf: Ptr[U8], from: Usize, to: Usize) -> Usize
+  i = from
+  total: Usize = 0
+  v_nl = Simd[U8, 32].splat(10)
+  while i + 32 <= to
+    chunk = Simd[U8, 32].load(&buf[i])
+    mask = (chunk == v_nl).bitmask()
+    if mask != 0
+      total += popcnt32(mask)
+    end
+    i += 32
+  end
+  while i < to
+    if buf[i] == 10
+      total += 1
+    end
+    i += 1
+  end
+  total
+end
+
+@[nogc]
+priv def has_nul_byte(buf: Ptr[U8], len: Usize) -> Bool
+  lim = len
+  if lim > 8192
+    lim = 8192
+  end
+  find_byte_simd(buf, lim, 0, 0) >= 0
+end
+
+@[nogc]
+priv def match_word_bounds(buf: Ptr[U8], len: Usize, pos: Usize, mlen: Usize) -> Bool
+  if pos > 0 and is_word_byte(buf[pos - 1])
+    return false
+  end
+  end_pos = pos + mlen
+  if end_pos < len and is_word_byte(buf[end_pos])
+    return false
+  end
+  true
+end
+
+# Two-byte SIMD literal search (checks first and last bytes in parallel across 32 lanes)
+@[nogc]
+@[export("hlgrep_find_lit_simd")]
+def find_lit_simd(buf: Ptr[U8], len: Usize, start: Usize, pat: Ptr[U8], pat_len: Usize, word: Bool) -> Isize
+  if pat_len == 0
+    return start.to_isize
+  end
+  if pat_len > len or start + pat_len > len
+    return -1
+  end
+  if pat_len == 1
+    c0 = pat[0]
+    p = start
+    while p < len
+      hit = find_byte_simd(buf, len, p, c0)
+      if hit < 0
+        return -1
+      end
+      hu = hit.to_usize
+      if !word or match_word_bounds(buf, len, hu, 1)
+        return hit
+      end
+      p = hu + 1
+    end
+    return -1
+  end
+
+  last_off = pat_len - 1
+  v_first = Simd[U8, 32].splat(pat[0])
+  v_last = Simd[U8, 32].splat(pat[last_off])
+  limit = len - last_off
+  i = start
+
+  while i + 64 <= limit
+    c0a = Simd[U8, 32].load(&buf[i])
+    c0b = Simd[U8, 32].load(&buf[i + last_off])
+    c1a = Simd[U8, 32].load(&buf[i + 32])
+    c1b = Simd[U8, 32].load(&buf[i + 32 + last_off])
+    m0 = ((c0a == v_first) & (c0b == v_last)).bitmask()
+    m1 = ((c1a == v_first) & (c1b == v_last)).bitmask()
+    mask = m0 | (m1 << 32)
+    if mask != 0
+      while mask != 0
+        bit = ctz64(mask)
+        cand = i + bit
+        if pat_len <= 2 or c_memcmp(&buf[cand + 1], &pat[1], pat_len - 2) == 0
+          if !word or match_word_bounds(buf, len, cand, pat_len)
+            return cand.to_isize
+          end
+        end
+        mask = mask & (mask - 1)
+      end
+    end
+    i += 64
+  end
+
+  while i + 32 <= limit
+    c_first = Simd[U8, 32].load(&buf[i])
+    c_last = Simd[U8, 32].load(&buf[i + last_off])
+    mask = ((c_first == v_first) & (c_last == v_last)).bitmask()
+    while mask != 0
+      bit = ctz64(mask)
+      cand = i + bit
+      if pat_len <= 2 or c_memcmp(&buf[cand + 1], &pat[1], pat_len - 2) == 0
+        if !word or match_word_bounds(buf, len, cand, pat_len)
+          return cand.to_isize
+        end
+      end
+      mask = mask & (mask - 1)
+    end
+    i += 32
+  end
+
+  while i + pat_len <= len
+    if buf[i] == pat[0] and buf[i + last_off] == pat[last_off]
+      if pat_len <= 2 or c_memcmp(&buf[i + 1], &pat[1], pat_len - 2) == 0
+        if !word or match_word_bounds(buf, len, i, pat_len)
+          return i.to_isize
+        end
+      end
+    end
+    i += 1
+  end
+  -1
+end
+
+@[nogc]
+priv def memeq_nocase(a: Ptr[U8], b_lower: Ptr[U8], n: Usize) -> Bool
+  k: Usize = 0
+  while k < n
+    if ascii_lower(a[k]) != b_lower[k]
+      return false
+    end
+    k += 1
+  end
+  true
+end
+
+# Case-insensitive two-byte SIMD literal search (pat_lower must already be ASCII-lowercased)
+@[nogc]
+def find_lit_nocase_simd(buf: Ptr[U8], len: Usize, start: Usize, pat_lower: Ptr[U8], pat_len: Usize, word: Bool) -> Isize
+  if pat_len == 0
+    return start.to_isize
+  end
+  if pat_len > len or start + pat_len > len
+    return -1
+  end
+  f_lo = pat_lower[0]
+  f_hi = ascii_upper(f_lo)
+  l_lo = pat_lower[pat_len - 1]
+  l_hi = ascii_upper(l_lo)
+  last_off = pat_len - 1
+
+  v_flo = Simd[U8, 32].splat(f_lo)
+  v_fhi = Simd[U8, 32].splat(f_hi)
+  v_llo = Simd[U8, 32].splat(l_lo)
+  v_lhi = Simd[U8, 32].splat(l_hi)
+  limit = len - last_off
+  i = start
+
+  while i + 32 <= limit
+    c0 = Simd[U8, 32].load(&buf[i])
+    c1 = Simd[U8, 32].load(&buf[i + last_off])
+    m0 = (c0 == v_flo) | (c0 == v_fhi)
+    m1 = (c1 == v_llo) | (c1 == v_lhi)
+    mask = (m0 & m1).bitmask()
+    while mask != 0
+      bit = ctz64(mask)
+      cand = i + bit
+      if pat_len <= 2 or memeq_nocase(&buf[cand + 1], &pat_lower[1], pat_len - 2)
+        if !word or match_word_bounds(buf, len, cand, pat_len)
+          return cand.to_isize
+        end
+      end
+      mask = mask & (mask - 1)
+    end
+    i += 32
+  end
+
+  while i + pat_len <= len
+    if ascii_lower(buf[i]) == f_lo and ascii_lower(buf[i + last_off]) == l_lo
+      if pat_len <= 2 or memeq_nocase(&buf[i + 1], &pat_lower[1], pat_len - 2)
+        if !word or match_word_bounds(buf, len, i, pat_len)
+          return i.to_isize
+        end
+      end
+    end
+    i += 1
+  end
+  -1
+end
+
+# -------------------- Linear-time @[nogc] Thompson NFA Regex Engine --------------------
+# Instruction ops:
+# 0 = MATCH, 1 = CHAR(arg=byte), 2 = ANY, 3 = CLASS(arg=class_idx),
+# 4 = SPLIT(out1, out2), 5 = JMP(out1), 6 = BOL(^), 7 = EOL($), 8 = WORD_BOUND(\b)
+
+const max_nfa_insts: I32 = 512
+const max_nfa_classes: I32 = 32
+
+struct NfaInst
+  op: U8
+  ch: U8
+  out1: I16
+  out2: I16
+end
+
+struct RegexProg
+  insts: StaticArray[NfaInst, 512]
+  n_insts: I32
+  # Each class is 32 bytes (256-bit ASCII bitmap)
+  classes: StaticArray[U8, 1024]
+  n_classes: I32
+  ignore_case: Bool
+  anchored_start: Bool
+  is_literal: Bool
+  # Required literal prefix/substring for SIMD prefilter
+  pref: StaticArray[U8, 128]
+  pref_lower: StaticArray[U8, 128]
+  pref_len: Usize
+  has_err: Bool
+end
+
+@[nogc]
+priv def is_regex_meta(c: U8) -> Bool
+  c == 46 or c == 42 or c == 43 or c == 63 or c == 124 or c == 40 or c == 41 or c == 91 or c == 93 or c == 94 or c == 36 or c == 92 or c == 123 or c == 125
+end
+
+@[nogc]
+priv def class_set_bit(prog: Ptr[RegexProg], cidx: I32, b: U8) -> Void
+  base = cidx * 32
+  off = (b >> 3).to_i32
+  bit = (1 << (b & 7)).to_u8
+  prog.*.classes[base + off] = prog.*.classes[base + off] | bit
+end
+
+@[nogc]
+priv def class_has_bit(prog: Ptr[RegexProg], cidx: I32, b: U8) -> Bool
+  base = cidx * 32
+  off = (b >> 3).to_i32
+  bit = (1 << (b & 7)).to_u8
+  (prog.*.classes[base + off] & bit) != 0
+end
+
+@[nogc]
+priv def nfa_emit(prog: Ptr[RegexProg], op: U8, ch: U8, o1: I16, o2: I16) -> I32
+  if prog.*.n_insts >= max_nfa_insts - 2
+    prog.*.has_err = true
+    return 0
+  end
+  idx = prog.*.n_insts
+  prog.*.insts[idx] = NfaInst.new(op, ch, o1, o2)
+  prog.*.n_insts += 1
+  idx
+end
+
+struct RegexParser
+  pat: Ptr[U8]
+  len: Usize
+  pos: Usize
+  prog: Ptr[RegexProg]
+end
+
+@[nogc]
+priv def rp_add_class_escape(p: Ptr[RegexParser], cidx: I32, esc: U8) -> Void
+  i: I32 = 0
+  if esc == 100 or esc == 68 # \d / \D
+    neg = (esc == 68)
+    while i < 256
+      is_d = (i >= 48 and i <= 57)
+      if (is_d and !neg) or (!is_d and neg)
+        class_set_bit(p.*.prog, cidx, i.to_u8)
+      end
+      i += 1
+    end
+  elsif esc == 119 or esc == 87 # \w / \W
+    neg = (esc == 87)
+    while i < 256
+      is_w = is_word_byte(i.to_u8)
+      if (is_w and !neg) or (!is_w and neg)
+        class_set_bit(p.*.prog, cidx, i.to_u8)
+      end
+      i += 1
+    end
+  elsif esc == 115 or esc == 83 # \s / \S
+    neg = (esc == 83)
+    while i < 256
+      is_s = is_space_byte(i.to_u8)
+      if (is_s and !neg) or (!is_s and neg)
+        class_set_bit(p.*.prog, cidx, i.to_u8)
+      end
+      i += 1
+    end
+  else
+    ch = esc
+    if esc == 110
+      ch = 10
+    elsif esc == 116
+      ch = 9
+    elsif esc == 114
+      ch = 13
+    end
+    class_set_bit(p.*.prog, cidx, ch)
+    if p.*.prog.*.ignore_case
+      class_set_bit(p.*.prog, cidx, ascii_lower(ch))
+      class_set_bit(p.*.prog, cidx, ascii_upper(ch))
+    end
+  end
+end
+
+# Returns start inst index; end is always prog.n_insts (next slot)
+@[nogc]
+priv def rp_parse_alt(p: Ptr[RegexParser]) -> I32
+  first_start = rp_parse_concat(p)
+  while p.*.pos < p.*.len and p.*.pat[p.*.pos] == 124 # '|'
+    p.*.pos += 1
+    # Wrap previous branch with SPLIT before first_start, JMP at end of first branch
+    # Simple approach: shift insts [first_start .. n_insts) up by 1 to insert SPLIT at first_start
+    n = p.*.prog.*.n_insts
+    if n >= max_nfa_insts - 4
+      p.*.prog.*.has_err = true
+      return first_start
+    end
+    k = n
+    while k > first_start
+      ins = p.*.prog.*.insts[k - 1]
+      if ins.op == 4 or ins.op == 5
+        if ins.out1 >= first_start.to_i16
+          ins.out1 = ins.out1 + 1
+        end
+        if ins.op == 4 and ins.out2 >= first_start.to_i16
+          ins.out2 = ins.out2 + 1
+        end
+      end
+      p.*.prog.*.insts[k] = ins
+      k -= 1
+    end
+    p.*.prog.*.n_insts = n + 1
+    jmp_idx = nfa_emit(p.*.prog, 5, 0, 0, 0)
+    rhs_start = rp_parse_concat(p)
+    after_rhs = p.*.prog.*.n_insts
+    p.*.prog.*.insts[first_start] = NfaInst.new(4, 0, (first_start + 1).to_i16, rhs_start.to_i16)
+    p.*.prog.*.insts[jmp_idx].out1 = after_rhs.to_i16
+  end
+  first_start
+end
+
+@[nogc]
+priv def rp_parse_concat(p: Ptr[RegexParser]) -> I32
+  start = p.*.prog.*.n_insts
+  while p.*.pos < p.*.len
+    c = p.*.pat[p.*.pos]
+    if c == 124 or c == 41 # '|' or ')'
+      break
+    end
+    _ = rp_parse_quant(p)
+    if p.*.prog.*.has_err
+      break
+    end
+  end
+  start
+end
+
+@[nogc]
+priv def rp_parse_quant(p: Ptr[RegexParser]) -> I32
+  atom_start = rp_parse_atom(p)
+  if p.*.prog.*.has_err or p.*.pos >= p.*.len
+    return atom_start
+  end
+  q = p.*.pat[p.*.pos]
+  if q == 42 or q == 43 or q == 63 # '*', '+', '?'
+    p.*.pos += 1
+    # Optional lazy modifier '?'
+    if p.*.pos < p.*.len and p.*.pat[p.*.pos] == 63
+      p.*.pos += 1
+    end
+    if q == 43 # '+' -> atom; SPLIT(atom_start, next)
+      nxt = p.*.prog.*.n_insts + 1
+      _ = nfa_emit(p.*.prog, 4, 0, atom_start.to_i16, nxt.to_i16)
+    elsif q == 63 # '?' -> insert SPLIT(atom_start+1, end) at atom_start
+      n = p.*.prog.*.n_insts
+      if n >= max_nfa_insts - 2
+        p.*.prog.*.has_err = true
+        return atom_start
+      end
+      k = n
+      while k > atom_start
+        ins = p.*.prog.*.insts[k - 1]
+        if ins.op == 4 or ins.op == 5
+          if ins.out1 >= atom_start.to_i16
+            ins.out1 = ins.out1 + 1
+          end
+          if ins.op == 4 and ins.out2 >= atom_start.to_i16
+            ins.out2 = ins.out2 + 1
+          end
+        end
+        p.*.prog.*.insts[k] = ins
+        k -= 1
+      end
+      p.*.prog.*.n_insts = n + 1
+      p.*.prog.*.insts[atom_start] = NfaInst.new(4, 0, (atom_start + 1).to_i16, p.*.prog.*.n_insts.to_i16)
+    else # '*' -> insert SPLIT(atom_start+1, end+1) at atom_start; JMP(atom_start) at end
+      n = p.*.prog.*.n_insts
+      if n >= max_nfa_insts - 3
+        p.*.prog.*.has_err = true
+        return atom_start
+      end
+      k = n
+      while k > atom_start
+        ins = p.*.prog.*.insts[k - 1]
+        if ins.op == 4 or ins.op == 5
+          if ins.out1 >= atom_start.to_i16
+            ins.out1 = ins.out1 + 1
+          end
+          if ins.op == 4 and ins.out2 >= atom_start.to_i16
+            ins.out2 = ins.out2 + 1
+          end
+        end
+        p.*.prog.*.insts[k] = ins
+        k -= 1
+      end
+      p.*.prog.*.n_insts = n + 1
+      _ = nfa_emit(p.*.prog, 5, 0, atom_start.to_i16, 0)
+      p.*.prog.*.insts[atom_start] = NfaInst.new(4, 0, (atom_start + 1).to_i16, p.*.prog.*.n_insts.to_i16)
+    end
+  end
+  atom_start
+end
+
+@[nogc]
+priv def rp_parse_atom(p: Ptr[RegexParser]) -> I32
+  start = p.*.prog.*.n_insts
+  if p.*.pos >= p.*.len
+    return start
+  end
+  c = p.*.pat[p.*.pos]
+  if c == 40 # '('
+    p.*.pos += 1
+    if p.*.pos + 1 < p.*.len and p.*.pat[p.*.pos] == 63 and p.*.pat[p.*.pos + 1] == 58 # (?:
+      p.*.pos += 2
+    end
+    _ = rp_parse_alt(p)
+    if p.*.pos < p.*.len and p.*.pat[p.*.pos] == 41
+      p.*.pos += 1
+    end
+    return start
+  elsif c == 46 # '.'
+    p.*.pos += 1
+    _ = nfa_emit(p.*.prog, 2, 0, 0, 0)
+    return start
+  elsif c == 94 # '^'
+    p.*.pos += 1
+    _ = nfa_emit(p.*.prog, 6, 0, 0, 0)
+    return start
+  elsif c == 36 # '$'
+    p.*.pos += 1
+    _ = nfa_emit(p.*.prog, 7, 0, 0, 0)
+    return start
+  elsif c == 91 # '['
+    p.*.pos += 1
+    if p.*.prog.*.n_classes >= max_nfa_classes
+      p.*.prog.*.has_err = true
+      return start
+    end
+    cidx = p.*.prog.*.n_classes
+    p.*.prog.*.n_classes += 1
+    ci: I32 = 0
+    while ci < 32
+      p.*.prog.*.classes[cidx * 32 + ci] = 0
+      ci += 1
+    end
+    neg = false
+    if p.*.pos < p.*.len and p.*.pat[p.*.pos] == 94
+      neg = true
+      p.*.pos += 1
+    end
+    first_in = true
+    while p.*.pos < p.*.len
+      ch = p.*.pat[p.*.pos]
+      if ch == 93 and !first_in
+        p.*.pos += 1
+        break
+      end
+      first_in = false
+      if ch == 92 and p.*.pos + 1 < p.*.len
+        p.*.pos += 1
+        esc = p.*.pat[p.*.pos]
+        p.*.pos += 1
+        rp_add_class_escape(p, cidx, esc)
+      elsif p.*.pos + 2 < p.*.len and p.*.pat[p.*.pos + 1] == 45 and p.*.pat[p.*.pos + 2] != 93
+        lo = ch
+        hi = p.*.pat[p.*.pos + 2]
+        p.*.pos += 3
+        b = lo.to_i32
+        while b <= hi.to_i32
+          class_set_bit(p.*.prog, cidx, b.to_u8)
+          if p.*.prog.*.ignore_case
+            class_set_bit(p.*.prog, cidx, ascii_lower(b.to_u8))
+            class_set_bit(p.*.prog, cidx, ascii_upper(b.to_u8))
+          end
+          b += 1
+        end
+      else
+        p.*.pos += 1
+        class_set_bit(p.*.prog, cidx, ch)
+        if p.*.prog.*.ignore_case
+          class_set_bit(p.*.prog, cidx, ascii_lower(ch))
+          class_set_bit(p.*.prog, cidx, ascii_upper(ch))
+        end
+      end
+    end
+    if neg
+      ni: I32 = 0
+      while ni < 32
+        p.*.prog.*.classes[cidx * 32 + ni] = ~p.*.prog.*.classes[cidx * 32 + ni]
+        ni += 1
+      end
+    end
+    _ = nfa_emit(p.*.prog, 3, cidx.to_u8, 0, 0)
+    return start
+  elsif c == 92 and p.*.pos + 1 < p.*.len # '\'
+    p.*.pos += 1
+    esc = p.*.pat[p.*.pos]
+    p.*.pos += 1
+    if esc == 98 # \b
+      _ = nfa_emit(p.*.prog, 8, 0, 0, 0)
+      return start
+    end
+    if esc == 100 or esc == 68 or esc == 119 or esc == 87 or esc == 115 or esc == 83
+      if p.*.prog.*.n_classes >= max_nfa_classes
+        p.*.prog.*.has_err = true
+        return start
+      end
+      cidx = p.*.prog.*.n_classes
+      p.*.prog.*.n_classes += 1
+      ci2: I32 = 0
+      while ci2 < 32
+        p.*.prog.*.classes[cidx * 32 + ci2] = 0
+        ci2 += 1
+      end
+      rp_add_class_escape(p, cidx, esc)
+      _ = nfa_emit(p.*.prog, 3, cidx.to_u8, 0, 0)
+      return start
+    end
+    lit = esc
+    if esc == 110
+      lit = 10
+    elsif esc == 116
+      lit = 9
+    elsif esc == 114
+      lit = 13
+    end
+    if p.*.prog.*.ignore_case
+      lit = ascii_lower(lit)
+    end
+    _ = nfa_emit(p.*.prog, 1, lit, 0, 0)
+    return start
+  else
+    p.*.pos += 1
+    ch2 = c
+    if p.*.prog.*.ignore_case
+      ch2 = ascii_lower(ch2)
+    end
+    _ = nfa_emit(p.*.prog, 1, ch2, 0, 0)
+    return start
+  end
+end
+
+# Extract longest required literal substring from regex (only when no top-level '|' alternation)
+@[nogc]
+priv def extract_required_literal(pat: Ptr[U8], len: Usize, prog: Ptr[RegexProg]) -> Void
+  # Reject if any top-level alternation exists
+  depth: I32 = 0
+  in_cls = false
+  i: Usize = 0
+  while i < len
+    c = pat[i]
+    if c == 92 and i + 1 < len
+      i += 2
+      next
+    end
+    if in_cls
+      if c == 93
+        in_cls = false
+      end
+      i += 1
+      next
+    end
+    if c == 91
+      in_cls = true
+    elsif c == 40
+      depth += 1
+    elsif c == 41 and depth > 0
+      depth -= 1
+    elsif c == 124 and depth == 0
+      prog.*.pref_len = 0
+      return
+    end
+    i += 1
+  end
+
+  best_start: Usize = 0
+  best_len: Usize = 0
+  cur_buf = StaticArray[U8, 128].zero()
+  cur_len: Usize = 0
+  best_buf = StaticArray[U8, 128].zero()
+
+  depth = 0
+  in_cls = false
+  i = 0
+  while i < len
+    c = pat[i]
+    if in_cls
+      if c == 92 and i + 1 < len
+        i += 2
+        next
+      end
+      if c == 93
+        in_cls = false
+      end
+      cur_len = 0
+      i += 1
+      next
+    end
+    if c == 91
+      in_cls = true
+      cur_len = 0
+      i += 1
+      next
+    end
+    if c == 40
+      depth += 1
+      cur_len = 0
+      i += 1
+      next
+    end
+    if c == 41
+      if depth > 0
+        depth -= 1
+      end
+      cur_len = 0
+      i += 1
+      next
+    end
+    if depth == 0
+      is_lit = false
+      lit_ch: U8 = 0
+      next_i = i + 1
+      if c == 92 and i + 1 < len
+        esc = pat[i + 1]
+        if esc != 100 and esc != 68 and esc != 119 and esc != 87 and esc != 115 and esc != 83 and esc != 98
+          is_lit = true
+          lit_ch = esc
+          if esc == 110
+            lit_ch = 10
+          elsif esc == 116
+            lit_ch = 9
+          elsif esc == 114
+            lit_ch = 13
+          end
+          next_i = i + 2
+        else
+          next_i = i + 2
+        end
+      elsif !is_regex_meta(c)
+        is_lit = true
+        lit_ch = c
+      end
+
+      # Check if followed by optional quantifier (* or ?)
+      if is_lit and next_i < len and (pat[next_i] == 42 or pat[next_i] == 63)
+        is_lit = false
+      end
+
+      if is_lit
+        if cur_len < 120
+          cur_buf[cur_len] = lit_ch
+          cur_len += 1
+          if cur_len > best_len
+            best_len = cur_len
+            bi: Usize = 0
+            while bi < cur_len
+              best_buf[bi] = cur_buf[bi]
+              bi += 1
+            end
+          end
+        end
+      else
+        cur_len = 0
+      end
+      i = next_i
+    else
+      i += 1
+    end
+  end
+
+  _ = best_start
+  prog.*.pref_len = best_len
+  k: Usize = 0
+  while k < best_len
+    prog.*.pref[k] = best_buf[k]
+    prog.*.pref_lower[k] = ascii_lower(best_buf[k])
+    k += 1
+  end
+end
+
+@[nogc]
+priv def compile_regex(prog: Ptr[RegexProg], pat: Ptr[U8], len: Usize, fixed: Bool, ignore_case: Bool) -> Bool
+  prog.*.n_insts = 0
+  prog.*.n_classes = 0
+  prog.*.ignore_case = ignore_case
+  prog.*.anchored_start = (!fixed and len > 0 and pat[0] == 94)
+  prog.*.has_err = false
+  prog.*.pref_len = 0
+
+  # Detect pure literal even when -F is not passed
+  pure_lit = fixed
+  if !pure_lit
+    pure_lit = true
+    i: Usize = 0
+    while i < len
+      if is_regex_meta(pat[i])
+        pure_lit = false
+        break
+      end
+      i += 1
+    end
+  end
+
+  prog.*.is_literal = pure_lit
+  if pure_lit
+    plen = len
+    if plen > 127
+      plen = 127
+    end
+    prog.*.pref_len = plen
+    k: Usize = 0
+    while k < plen
+      prog.*.pref[k] = pat[k]
+      prog.*.pref_lower[k] = ascii_lower(pat[k])
+      k += 1
+    end
+    return true
+  end
+
+  extract_required_literal(pat, len, prog)
+
+  # Unanchored search prepends .*? (SPLIT(3, 1); ANY; JMP(0)) unless anchored at '^'
+  if !prog.*.anchored_start
+    _ = nfa_emit(prog, 4, 0, 3, 1)
+    _ = nfa_emit(prog, 2, 0, 0, 0)
+    _ = nfa_emit(prog, 5, 0, 0, 0)
+  end
+  parser = RegexParser.new(pat, len, 0, prog)
+  _ = rp_parse_alt(&parser)
+  _ = nfa_emit(prog, 0, 0, 0, 0)
+  !prog.*.has_err
+end
+
+@[nogc]
+priv def nfa_add_state(
+  prog: Ptr[RegexProg],
+  list: Ptr[I16],
+  list_len: Ptr[I32],
+  seen: Ptr[I32],
+  gen: I32,
+  pc: I32,
+  line: Ptr[U8],
+  line_len: Usize,
+  pos: Usize
+) -> Void
+  if pc < 0 or pc >= prog.*.n_insts
+    return
+  end
+  if seen[pc] == gen
+    return
+  end
+  seen[pc] = gen
+  ins = prog.*.insts[pc]
+  if ins.op == 4 # SPLIT
+    nfa_add_state(prog, list, list_len, seen, gen, ins.out1.to_i32, line, line_len, pos)
+    nfa_add_state(prog, list, list_len, seen, gen, ins.out2.to_i32, line, line_len, pos)
+  elsif ins.op == 5 # JMP
+    nfa_add_state(prog, list, list_len, seen, gen, ins.out1.to_i32, line, line_len, pos)
+  elsif ins.op == 6 # BOL
+    if pos == 0
+      nfa_add_state(prog, list, list_len, seen, gen, pc + 1, line, line_len, pos)
+    end
+  elsif ins.op == 7 # EOL
+    if pos == line_len
+      nfa_add_state(prog, list, list_len, seen, gen, pc + 1, line, line_len, pos)
+    end
+  elsif ins.op == 8 # WORD_BOUND
+    prev_w = pos > 0 and is_word_byte(line[pos - 1])
+    next_w = pos < line_len and is_word_byte(line[pos])
+    if prev_w != next_w
+      nfa_add_state(prog, list, list_len, seen, gen, pc + 1, line, line_len, pos)
+    end
+  else
+    n = list_len.*
+    if n < max_nfa_insts
+      list[n] = pc.to_i16
+      list_len.* = n + 1
+    end
+  end
+end
+
+@[nogc]
+priv def nfa_match_line(prog: Ptr[RegexProg], line: Ptr[U8], line_len: Usize) -> Bool
+  clist = StaticArray[I16, 512].zero()
+  nlist = StaticArray[I16, 512].zero()
+  seen = StaticArray[I32, 512].zero()
+  clen: I32 = 0
+  nlen: I32 = 0
+  gen: I32 = 1
+
+  nfa_add_state(prog, &clist[0], &clen, &seen[0], gen, 0, line, line_len, 0)
+
+  pos: Usize = 0
+  while pos <= line_len
+    # Check if MATCH state is active
+    ci: I32 = 0
+    while ci < clen
+      if prog.*.insts[clist[ci].to_i32].op == 0
+        return true
+      end
+      ci += 1
+    end
+    if pos == line_len or clen == 0
+      break
+    end
+
+    ch = line[pos]
+    ch_cmp = ch
+    if prog.*.ignore_case
+      ch_cmp = ascii_lower(ch)
+    end
+    gen += 1
+    nlen = 0
+    ci = 0
+    while ci < clen
+      pc = clist[ci].to_i32
+      ins = prog.*.insts[pc]
+      ok = false
+      if ins.op == 1
+        ok = (ch_cmp == ins.ch)
+      elsif ins.op == 2
+        ok = (ch != 10)
+      elsif ins.op == 3
+        ok = class_has_bit(prog, ins.ch.to_i32, ch)
+      end
+      if ok
+        nfa_add_state(prog, &nlist[0], &nlen, &seen[0], gen, pc + 1, line, line_len, pos + 1)
+      end
+      ci += 1
+    end
+
+    # Swap clist <- nlist
+    si: I32 = 0
+    while si < nlen
+      clist[si] = nlist[si]
+      si += 1
+    end
+    clen = nlen
+    pos += 1
+  end
+  false
+end
+
+# -------------------- Glob & .gitignore matching --------------------
+
+@[nogc]
+priv def glob_match_impl(pat: Ptr[U8], pi: Usize, txt: Ptr[U8], ti: Usize) -> Bool
+  p = pi
+  t = ti
+  while pat[p] != 0
+    pc = pat[p]
+    if pc == 42 # '*'
+      while pat[p] == 42
+        p += 1
+      end
+      if pat[p] == 0
+        return true
+      end
+      while txt[t] != 0
+        if glob_match_impl(pat, p, txt, t)
+          return true
+        end
+        t += 1
+      end
+      return glob_match_impl(pat, p, txt, t)
+    elsif pc == 63 # '?'
+      if txt[t] == 0
+        return false
+      end
+      p += 1
+      t += 1
+    else
+      if txt[t] != pc
+        return false
+      end
+      p += 1
+      t += 1
+    end
+  end
+  txt[t] == 0
+end
+
+@[nogc]
+priv def glob_match(pat: Ptr[U8], txt: Ptr[U8]) -> Bool
+  glob_match_impl(pat, 0, txt, 0)
+end
+
+@[nogc]
+priv def path_basename(path: Ptr[U8]) -> Ptr[U8]
+  last: Usize = 0
+  i: Usize = 0
+  while path[i] != 0
+    if path[i] == 47
+      last = i + 1
+    end
+    i += 1
+  end
+  &path[last]
+end
+
+# -------------------- Global search config & parallel state --------------------
+
+const max_pats: I32 = 16
+const max_globs: I32 = 32
+
+struct Config
+  pats: StaticArray[Ptr[U8]?, 16]
+  pat_lens: StaticArray[Usize, 16]
+  n_pats: I32
+  progs: StaticArray[RegexProg, 16]
+
+  globs: StaticArray[Ptr[U8]?, 32]
+  glob_neg: StaticArray[Bool, 32]
+  n_globs: I32
+
+  fixed: Bool
+  ignore_case: Bool
+  smart_case: Bool
+  word: Bool
+  invert: Bool
+  count_only: Bool
+  files_with_matches: Bool
+  files_list_only: Bool
+  show_line_num: Bool
+  show_filename: Bool
+  filename_explicit: Bool
+  line_num_explicit: Bool
+  quiet: Bool
+  hidden: Bool
+  no_ignore: Bool
+  text_mode: Bool
+  max_count: U64
+  threads: I32
+end
+
+g_cfg: Config = Config.zero()
+
+# Collected file list (flat NUL-terminated path strings + offset table)
+g_path_arena: ByteBuf = ByteBuf.new(nil, 0, 0)
+g_file_offs: Ptr[Usize]? = nil
+g_file_count: Usize = 0
+g_file_cap: Usize = 0
+
+g_next_file: U64 = 0
+g_total_matches: U64 = 0
+g_out_mutex: StaticArray[U64, 8] = StaticArray[U64, 8].zero()
+
+@[nogc]
+priv def push_file_path(path: Ptr[U8], plen: Usize) -> Void
+  if g_file_count >= g_file_cap
+    ncap = g_file_cap * 2
+    if ncap < 256
+      ncap = 256
+    end
+    raw = c_realloc_v(bitcast[Ptr[Void]?](g_file_offs), ncap * sizeof[Usize]())
+    if raw == nil
+      return
+    end
+    g_file_offs = bitcast[Ptr[Usize]?](raw)
+    g_file_cap = ncap
+  end
+  off = g_path_arena.len
+  g_path_arena.push_bytes(path, plen)
+  g_path_arena.push_byte(0)
+  offs = g_file_offs
+  if offs != nil
+    offs[g_file_count] = off
+    g_file_count += 1
+  end
+end
+
+@[nogc]
+priv def path_matches_globs(path: Ptr[U8]) -> Bool
+  if g_cfg.n_globs == 0
+    return true
+  end
+  base = path_basename(path)
+  has_inc = false
+  inc_hit = false
+  i: I32 = 0
+  while i < g_cfg.n_globs
+    gp = g_cfg.globs[i]
+    if gp != nil
+      if g_cfg.glob_neg[i]
+        if glob_match(gp, base) or glob_match(gp, path)
+          return false
+        end
+      else
+        has_inc = true
+        if glob_match(gp, base) or glob_match(gp, path)
+          inc_hit = true
+        end
+      end
+    end
+    i += 1
+  end
+  if has_inc
+    return inc_hit
+  end
+  true
+end
+
+@[nogc]
+priv def is_default_ignored_dir(name: Ptr[U8]) -> Bool
+  cstr_eq(name, ".git") or cstr_eq(name, ".hg") or cstr_eq(name, ".svn") or cstr_eq(name, "node_modules") or cstr_eq(name, "target")
+end
+
+@[nogc]
+priv def walk_dir(dir_path: Ptr[U8], depth: I32) -> Void
+  if depth > 64
+    return
+  end
+  dp = c_opendir(dir_path)
+  if dp == nil
+    return
+  end
+  dlen = c_strlen(dir_path)
+  # Strip trailing slash unless "/"
+  eff_len = dlen
+  if eff_len > 1 and dir_path[eff_len - 1] == 47
+    eff_len -= 1
+  end
+  is_dot = (eff_len == 1 and dir_path[0] == 46)
+
+  path_buf = StaticArray[U8, 4096].zero()
+
+  while true
+    ent = c_readdir(dp)
+    if ent == nil
+      break
+    end
+    # Linux x86_64/arm64 dirent offsets: d_type @ 18, d_name @ 19
+    dtype = ent[18]
+    name = &ent[19]
+    if name[0] == 46 and (name[1] == 0 or (name[1] == 46 and name[2] == 0))
+      next
+    end
+    if !g_cfg.hidden and name[0] == 46
+      next
+    end
+    if !g_cfg.no_ignore and dtype == dt_dir and is_default_ignored_dir(name)
+      next
+    end
+    nlen = c_strlen(name)
+    full_len: Usize = 0
+    if is_dot
+      if nlen + 1 >= 4096
+        next
+      end
+      _ = c_memcpy(&path_buf[0], name, nlen)
+      full_len = nlen
+    else
+      if eff_len + 1 + nlen + 1 >= 4096
+        next
+      end
+      _ = c_memcpy(&path_buf[0], dir_path, eff_len)
+      path_buf[eff_len] = 47
+      _ = c_memcpy(&path_buf[eff_len + 1], name, nlen)
+      full_len = eff_len + 1 + nlen
+    end
+    path_buf[full_len] = 0
+
+    if dtype == dt_dir
+      walk_dir(&path_buf[0], depth + 1)
+    elsif dtype == dt_reg or dtype == 0
+      # If DT_UNKNOWN (0), check if opendir succeeds
+      if dtype == 0
+        sub = c_opendir(&path_buf[0])
+        if sub != nil
+          _ = c_closedir(sub)
+          if g_cfg.no_ignore or !is_default_ignored_dir(name)
+            walk_dir(&path_buf[0], depth + 1)
+          end
+          next
+        end
+      end
+      if path_matches_globs(&path_buf[0])
+        push_file_path(&path_buf[0], full_len)
+      end
+    end
+  end
+  _ = c_closedir(dp)
+end
+
+# -------------------- Line & Buffer Search Engine --------------------
+
+@[nogc]
+priv def emit_match_line(out: Ptr[ByteBuf], path: Ptr[U8]?, line_no: U64, line: Ptr[U8], llen: Usize) -> Void
+  if g_cfg.show_filename and path != nil
+    out.*.push_cstr(path)
+    out.*.push_byte(58) # ':'
+  end
+  if g_cfg.show_line_num
+    out.*.push_u64(line_no)
+    out.*.push_byte(58)
+  end
+  out.*.push_bytes(line, llen)
+  out.*.push_byte(10)
+end
+
+@[nogc]
+priv def line_matches_any(line: Ptr[U8], llen: Usize) -> Bool
+  pi: I32 = 0
+  while pi < g_cfg.n_pats
+    prog = &g_cfg.progs[pi]
+    if prog.*.is_literal
+      pat = g_cfg.pats[pi]
+      plen = g_cfg.pat_lens[pi]
+      if pat != nil
+        hit: Isize = -1
+        if prog.*.ignore_case
+          hit = find_lit_nocase_simd(line, llen, 0, &prog.*.pref_lower[0], prog.*.pref_len, g_cfg.word)
+        else
+          hit = find_lit_simd(line, llen, 0, pat, plen, g_cfg.word)
+        end
+        if hit >= 0
+          return true
+        end
+      end
+    else
+      if prog.*.pref_len > 0
+        hit2: Isize = -1
+        if prog.*.ignore_case
+          hit2 = find_lit_nocase_simd(line, llen, 0, &prog.*.pref_lower[0], prog.*.pref_len, false)
+        else
+          hit2 = find_lit_simd(line, llen, 0, &prog.*.pref[0], prog.*.pref_len, false)
+        end
+        if hit2 < 0
+          pi += 1
+          next
+        end
+      end
+      if nfa_match_line(prog, line, llen)
+        return true
+      end
+    end
+    pi += 1
+  end
+  false
+end
+
+# Ultra-fast SIMD-accelerated whole-buffer search when single pattern has a literal or required prefix
+@[nogc]
+priv def search_buffer_chunk(buf: Ptr[U8], len: Usize, path: Ptr[U8]?, out: Ptr[ByteBuf], line_base: Ptr[U64], check_bin: Bool, prev_matches: U64) -> U64
+  if len == 0
+    return 0
+  end
+  if check_bin and !g_cfg.text_mode and has_nul_byte(buf, len)
+    return (0 - 1.to_i64).to_u64
+  end
+
+  matches: U64 = 0
+  can_fast_simd = (!g_cfg.invert and g_cfg.n_pats == 1 and g_cfg.progs[0].pref_len > 0)
+
+  if can_fast_simd
+    prog = &g_cfg.progs[0]
+    pat_raw = g_cfg.pats[0]
+    pat_len = g_cfg.pat_lens[0]
+    is_lit = prog.*.is_literal
+    icase = prog.*.ignore_case
+
+    pos: Usize = 0
+    last_nl_pos: Usize = 0
+    cur_line_no = line_base.*
+
+    while pos < len
+      hit: Isize = -1
+      if is_lit and pat_raw != nil
+        if icase
+          hit = find_lit_nocase_simd(buf, len, pos, &prog.*.pref_lower[0], prog.*.pref_len, g_cfg.word)
+        else
+          hit = find_lit_simd(buf, len, pos, pat_raw, pat_len, g_cfg.word)
+        end
+      else
+        if icase
+          hit = find_lit_nocase_simd(buf, len, pos, &prog.*.pref_lower[0], prog.*.pref_len, false)
+        else
+          hit = find_lit_simd(buf, len, pos, &prog.*.pref[0], prog.*.pref_len, false)
+        end
+      end
+      if hit < 0
+        break
+      end
+
+      hu = hit.to_usize
+      lstart = rfind_newline_simd(buf, hu)
+      nl_idx = find_byte_simd(buf, len, hu, 10)
+      lend = len
+      if nl_idx >= 0
+        lend = nl_idx.to_usize
+      end
+      llen = lend - lstart
+      if llen > 0 and buf[lstart + llen - 1] == 13
+        llen -= 1
+      end
+
+      ok = true
+      if !is_lit
+        ok = nfa_match_line(prog, &buf[lstart], llen)
+      end
+
+      if ok
+        matches += 1
+        if g_cfg.quiet
+          return 1
+        end
+        if g_cfg.files_with_matches
+          if path != nil
+            out.*.push_cstr(path)
+            out.*.push_byte(10)
+          end
+          return 1
+        end
+        if !g_cfg.count_only
+          if g_cfg.show_line_num
+            cur_line_no += count_newlines_simd(buf, last_nl_pos, lstart).to_u64
+            last_nl_pos = lstart
+          end
+          emit_match_line(out, path, cur_line_no, &buf[lstart], llen)
+          if out.*.len >= 65536
+            out.*.flush_fd(1, &g_out_mutex[0])
+          end
+        end
+        if g_cfg.max_count > 0 and prev_matches + matches >= g_cfg.max_count
+          break
+        end
+      end
+
+      if lend >= len
+        break
+      end
+      pos = lend + 1
+    end
+
+    if !g_cfg.count_only and g_cfg.show_line_num
+      cur_line_no += count_newlines_simd(buf, last_nl_pos, len).to_u64
+      line_base.* = cur_line_no
+    end
+    return matches
+  end
+
+  pos2: Usize = 0
+  line_no = line_base.*
+  while pos2 < len
+    nl = find_byte_simd(buf, len, pos2, 10)
+    lend = len
+    if nl >= 0
+      lend = nl.to_usize
+    end
+    llen = lend - pos2
+    if llen > 0 and buf[pos2 + llen - 1] == 13
+      llen -= 1
+    end
+    hit_l = line_matches_any(&buf[pos2], llen)
+    if g_cfg.invert
+      hit_l = !hit_l
+    end
+    if hit_l
+      matches += 1
+      if g_cfg.quiet
+        return 1
+      end
+      if g_cfg.files_with_matches
+        if path != nil
+          out.*.push_cstr(path)
+          out.*.push_byte(10)
+        end
+        return 1
+      end
+      if !g_cfg.count_only
+        emit_match_line(out, path, line_no, &buf[pos2], llen)
+        if out.*.len >= 65536
+          out.*.flush_fd(1, &g_out_mutex[0])
+        end
+      end
+      if g_cfg.max_count > 0 and prev_matches + matches >= g_cfg.max_count
+        break
+      end
+    end
+    if lend >= len
+      line_no += 1
+      break
+    end
+    pos2 = lend + 1
+    line_no += 1
+  end
+  line_base.* = line_no
+  matches
+end
+
+@[nogc]
+priv def search_buffer(buf: Ptr[U8], len: Usize, path: Ptr[U8]?, out: Ptr[ByteBuf]) -> U64
+  lno: U64 = 1
+  m = search_buffer_chunk(buf, len, path, out, &lno, true, 0)
+  if m == (0 - 1.to_i64).to_u64
+    return 0
+  end
+  if g_cfg.count_only and m > 0
+    if g_cfg.show_filename and path != nil
+      out.*.push_cstr(path)
+      out.*.push_byte(58)
+    end
+    out.*.push_u64(m)
+    out.*.push_byte(10)
+  end
+  m
+end
+
+@[nogc]
+priv def search_file(path: Ptr[U8], out: Ptr[ByteBuf], scratch: Ptr[ByteBuf]) -> U64
+  fd = c_open(path, 0, 0)
+  if fd < 0
+    return 0
+  end
+  # Stream in 256 KiB L2-resident chunks (avoids mmap minor page-fault storms)
+  chunk_sz: Usize = 262144
+  if !scratch.*.reserve(chunk_sz + 4096)
+    _ = c_close(fd)
+    return 0
+  end
+  sp0 = scratch.*.data
+  if sp0 == nil
+    _ = c_close(fd)
+    return 0
+  end
+  sp: Ptr[U8] = sp0
+
+  carry: Usize = 0
+  total_m: U64 = 0
+  line_no: U64 = 1
+  first_chunk = true
+
+  while true
+    if carry + chunk_sz > scratch.*.cap
+      if !scratch.*.reserve(carry + chunk_sz - scratch.*.len)
+        break
+      end
+      nsp = scratch.*.data
+      if nsp == nil
+        break
+      end
+      sp = nsp
+    end
+    r = c_read(fd, &sp[carry], chunk_sz)
+    if r <= 0
+      if carry > 0
+        cm = search_buffer_chunk(sp, carry, path, out, &line_no, first_chunk, total_m)
+        if cm != (0 - 1.to_i64).to_u64
+          total_m += cm
+        end
+      end
+      break
+    end
+    avail = carry + r.to_usize
+    # Process up to the last newline in the chunk; carry partial tail line forward
+    split_pos = rfind_newline_simd(sp, avail)
+    if split_pos == 0
+      # No newline in chunk yet; accumulate until newline or EOF
+      carry = avail
+      if first_chunk and !g_cfg.text_mode and has_nul_byte(sp, avail)
+        total_m = 0
+        break
+      end
+      first_chunk = false
+      next
+    end
+    cm = search_buffer_chunk(sp, split_pos, path, out, &line_no, first_chunk, total_m)
+    first_chunk = false
+    if cm == (0 - 1.to_i64).to_u64
+      total_m = 0
+      break
+    end
+    total_m += cm
+    if (g_cfg.quiet or g_cfg.files_with_matches) and total_m > 0
+      break
+    end
+    if g_cfg.max_count > 0 and total_m >= g_cfg.max_count
+      break
+    end
+    rem = avail - split_pos
+    if rem > 0
+      _ = c_memcpy(sp, &sp[split_pos], rem)
+    end
+    carry = rem
+  end
+  _ = c_close(fd)
+
+  if g_cfg.count_only and total_m > 0
+    if g_cfg.show_filename
+      out.*.push_cstr(path)
+      out.*.push_byte(58)
+    end
+    out.*.push_u64(total_m)
+    out.*.push_byte(10)
+  end
+  total_m
+end
+
+@[nogc]
+priv def search_stdin(out: Ptr[ByteBuf]) -> U64
+  buf = bytebuf_init(65536)
+  chunk = StaticArray[U8, 32768].zero()
+  while true
+    r = c_read(0, &chunk[0], 32768)
+    if r <= 0
+      break
+    end
+    buf.push_bytes(&chunk[0], r.to_usize)
+  end
+  m: U64 = 0
+  p = buf.data
+  if p != nil and buf.len > 0
+    m = search_buffer(p, buf.len, nil, out)
+  end
+  buf.destroy()
+  m
+end
+
+@[nogc]
+priv def worker_entry(arg: Ptr[Void]?) -> Ptr[Void]?
+  _ = arg
+  out = bytebuf_init(65536)
+  scratch = bytebuf_init(8192)
+  local_hits: U64 = 0
+  offs = g_file_offs
+  arena = g_path_arena.data
+
+  if offs != nil and arena != nil
+    while true
+      idx = (&g_next_file).atomic_add(1, 0).to_usize
+      if idx >= g_file_count
+        break
+      end
+      if g_cfg.quiet and (&g_total_matches).atomic_load(0) > 0
+        break
+      end
+      p = &arena[offs[idx]]
+      local_hits += search_file(p, &out, &scratch)
+    end
+  end
+
+  out.flush_fd(1, &g_out_mutex[0])
+  out.destroy()
+  scratch.destroy()
+  if local_hits > 0
+    _ = (&g_total_matches).atomic_add(local_hits, 0)
+  end
+  nil
+end
+
+# -------------------- CLI Parsing & Entrypoint --------------------
+
+@[nogc]
+priv def print_help() -> Void
+  write_cstr(1, "hlgrep — ripgrep-compatible multi-threaded search in pure H (--no-gc, Simd[U8, 32])\n\n")
+  write_cstr(1, "Usage: hlgrep [OPTIONS] PATTERN [PATH ...]\n\n")
+  write_cstr(1, "Options:\n")
+  write_cstr(1, "  -F, --fixed-strings       Treat pattern as a literal string\n")
+  write_cstr(1, "  -i, --ignore-case         Case-insensitive search\n")
+  write_cstr(1, "  -S, --smart-case          Case-insensitive if pattern is all lowercase\n")
+  write_cstr(1, "  -w, --word-regexp         Match whole words only\n")
+  write_cstr(1, "  -v, --invert-match        Select non-matching lines\n")
+  write_cstr(1, "  -c, --count               Print count of matching lines per file\n")
+  write_cstr(1, "  -l, --files-with-matches  Print only paths with matches\n")
+  write_cstr(1, "  -n, --line-number         Show 1-based line numbers (default)\n")
+  write_cstr(1, "  -N, --no-line-number      Suppress line numbers\n")
+  write_cstr(1, "  -H, --with-filename       Always print file path\n")
+  write_cstr(1, "  -I, --no-filename         Never print file path\n")
+  write_cstr(1, "  -q, --quiet               Suppress output; exit 0 on first match\n")
+  write_cstr(1, "  -m, --max-count NUM       Stop after NUM matches per file\n")
+  write_cstr(1, "  -e, --regexp PATTERN      Add search pattern (repeatable)\n")
+  write_cstr(1, "  -g, --glob GLOB           Include or exclude (!glob) files\n")
+  write_cstr(1, "  -., --hidden              Search hidden files and directories\n")
+  write_cstr(1, "  -u, --no-ignore           Do not skip default ignored directories\n")
+  write_cstr(1, "  -a, --text                Search binary files as text\n")
+  write_cstr(1, "  -j, --threads NUM         Number of worker threads\n")
+  write_cstr(1, "      --files               Print each file that would be searched\n")
+  write_cstr(1, "  -V, --version             Print version\n")
+  write_cstr(1, "  -h, --help                Print help\n")
+end
+
+@[nogc]
+priv def pat_has_upper(s: Ptr[U8], len: Usize) -> Bool
+  i: Usize = 0
+  while i < len
+    if s[i] >= 65 and s[i] <= 90
+      return true
+    end
+    i += 1
+  end
+  false
+end
+
+@[nogc]
+def main() -> I32
+  argc = hl_argc()
+  g_cfg.show_line_num = true
+  paths = StaticArray[Ptr[U8]?, 64].zero()
+  n_paths: I32 = 0
+  end_opts = false
+
+  i: I32 = 1
+  while i < argc
+    arg = hl_argv(i)
+    if !end_opts and arg[0] == 45 and arg[1] != 0
+      if cstr_eq(arg, "--")
+        end_opts = true
+      elsif cstr_eq(arg, "-h") or cstr_eq(arg, "--help")
+        print_help()
+        return 0
+      elsif cstr_eq(arg, "-V") or cstr_eq(arg, "--version")
+        write_cstr(1, hlgrep_version)
+        return 0
+      elsif cstr_eq(arg, "-F") or cstr_eq(arg, "--fixed-strings")
+        g_cfg.fixed = true
+      elsif cstr_eq(arg, "-i") or cstr_eq(arg, "--ignore-case")
+        g_cfg.ignore_case = true
+      elsif cstr_eq(arg, "-S") or cstr_eq(arg, "--smart-case")
+        g_cfg.smart_case = true
+      elsif cstr_eq(arg, "-w") or cstr_eq(arg, "--word-regexp")
+        g_cfg.word = true
+      elsif cstr_eq(arg, "-v") or cstr_eq(arg, "--invert-match")
+        g_cfg.invert = true
+      elsif cstr_eq(arg, "-c") or cstr_eq(arg, "--count")
+        g_cfg.count_only = true
+      elsif cstr_eq(arg, "-l") or cstr_eq(arg, "--files-with-matches")
+        g_cfg.files_with_matches = true
+      elsif cstr_eq(arg, "-n") or cstr_eq(arg, "--line-number")
+        g_cfg.show_line_num = true
+        g_cfg.line_num_explicit = true
+      elsif cstr_eq(arg, "-N") or cstr_eq(arg, "--no-line-number")
+        g_cfg.show_line_num = false
+        g_cfg.line_num_explicit = true
+      elsif cstr_eq(arg, "-H") or cstr_eq(arg, "--with-filename")
+        g_cfg.show_filename = true
+        g_cfg.filename_explicit = true
+      elsif cstr_eq(arg, "-I") or cstr_eq(arg, "--no-filename")
+        g_cfg.show_filename = false
+        g_cfg.filename_explicit = true
+      elsif cstr_eq(arg, "-q") or cstr_eq(arg, "--quiet")
+        g_cfg.quiet = true
+      elsif cstr_eq(arg, "-.") or cstr_eq(arg, "--hidden")
+        g_cfg.hidden = true
+      elsif cstr_eq(arg, "-u") or cstr_eq(arg, "-uu") or cstr_eq(arg, "--no-ignore")
+        g_cfg.no_ignore = true
+        if cstr_eq(arg, "-uu")
+          g_cfg.hidden = true
+        end
+      elsif cstr_eq(arg, "-a") or cstr_eq(arg, "--text")
+        g_cfg.text_mode = true
+      elsif cstr_eq(arg, "--files")
+        g_cfg.files_list_only = true
+      elsif (cstr_eq(arg, "-e") or cstr_eq(arg, "--regexp")) and i + 1 < argc
+        i += 1
+        if g_cfg.n_pats < max_pats
+          p = hl_argv(i)
+          g_cfg.pats[g_cfg.n_pats] = p
+          g_cfg.pat_lens[g_cfg.n_pats] = c_strlen(p)
+          g_cfg.n_pats += 1
+        end
+      elsif (cstr_eq(arg, "-g") or cstr_eq(arg, "--glob")) and i + 1 < argc
+        i += 1
+        if g_cfg.n_globs < max_globs
+          g = hl_argv(i)
+          if g[0] == 33 # '!'
+            g_cfg.globs[g_cfg.n_globs] = &g[1]
+            g_cfg.glob_neg[g_cfg.n_globs] = true
+          else
+            g_cfg.globs[g_cfg.n_globs] = g
+            g_cfg.glob_neg[g_cfg.n_globs] = false
+          end
+          g_cfg.n_globs += 1
+        end
+      elsif (cstr_eq(arg, "-m") or cstr_eq(arg, "--max-count")) and i + 1 < argc
+        i += 1
+        g_cfg.max_count = parse_i32(hl_argv(i)).to_u64
+      elsif (cstr_eq(arg, "-j") or cstr_eq(arg, "--threads")) and i + 1 < argc
+        i += 1
+        g_cfg.threads = parse_i32(hl_argv(i))
+      elsif arg[1] != 45
+        # Combined short flags like -in, -Fl, -ni
+        fi: Usize = 1
+        while arg[fi] != 0
+          fc = arg[fi]
+          if fc == 70 # F
+            g_cfg.fixed = true
+          elsif fc == 105 # i
+            g_cfg.ignore_case = true
+          elsif fc == 83 # S
+            g_cfg.smart_case = true
+          elsif fc == 119 # w
+            g_cfg.word = true
+          elsif fc == 118 # v
+            g_cfg.invert = true
+          elsif fc == 99 # c
+            g_cfg.count_only = true
+          elsif fc == 108 # l
+            g_cfg.files_with_matches = true
+          elsif fc == 110 # n
+            g_cfg.show_line_num = true
+            g_cfg.line_num_explicit = true
+          elsif fc == 78 # N
+            g_cfg.show_line_num = false
+            g_cfg.line_num_explicit = true
+          elsif fc == 72 # H
+            g_cfg.show_filename = true
+            g_cfg.filename_explicit = true
+          elsif fc == 73 # I
+            g_cfg.show_filename = false
+            g_cfg.filename_explicit = true
+          elsif fc == 113 # q
+            g_cfg.quiet = true
+          elsif fc == 46 # .
+            g_cfg.hidden = true
+          elsif fc == 117 # u
+            g_cfg.no_ignore = true
+          elsif fc == 97 # a
+            g_cfg.text_mode = true
+          end
+          fi += 1
+        end
+      else
+        write_cstr(2, "hlgrep: unknown option: ")
+        write_cstr(2, arg)
+        write_cstr(2, "\n")
+        return 2
+      end
+    else
+      if !g_cfg.files_list_only and g_cfg.n_pats == 0
+        g_cfg.pats[0] = arg
+        g_cfg.pat_lens[0] = c_strlen(arg)
+        g_cfg.n_pats = 1
+      elsif n_paths < 64
+        paths[n_paths] = arg
+        n_paths += 1
+      end
+    end
+    i += 1
+  end
+
+  if !g_cfg.files_list_only and g_cfg.n_pats == 0
+    write_cstr(2, "hlgrep: missing search pattern (try --help)\n")
+    return 2
+  end
+
+  # Compile all patterns
+  if !g_cfg.files_list_only
+    pi: I32 = 0
+    while pi < g_cfg.n_pats
+      pp = g_cfg.pats[pi]
+      plen = g_cfg.pat_lens[pi]
+      if pp != nil
+        ic = g_cfg.ignore_case
+        if !ic and g_cfg.smart_case and !pat_has_upper(pp, plen)
+          ic = true
+        end
+        if !compile_regex(&g_cfg.progs[pi], pp, plen, g_cfg.fixed, ic)
+          write_cstr(2, "hlgrep: invalid or too-complex pattern\n")
+          return 2
+        end
+      end
+      pi += 1
+    end
+  end
+
+  # Read stdin when no paths given and stdin is not a TTY
+  if !g_cfg.files_list_only and n_paths == 0 and c_isatty(0) == 0
+    if !g_cfg.line_num_explicit
+      g_cfg.show_line_num = false
+    end
+    out = bytebuf_init(65536)
+    hits = search_stdin(&out)
+    out.flush_fd(1, nil)
+    out.destroy()
+    if hits > 0
+      return 0
+    end
+    return 1
+  end
+
+  # Default path is "."
+  if n_paths == 0
+    paths[0] = "."
+    n_paths = 1
+  end
+
+  # Collect files
+  g_path_arena = bytebuf_init(65536)
+  has_dir = false
+  k: I32 = 0
+  while k < n_paths
+    tp = paths[k]
+    if tp != nil
+      dp = c_opendir(tp)
+      if dp != nil
+        _ = c_closedir(dp)
+        has_dir = true
+        walk_dir(tp, 0)
+      else
+        push_file_path(tp, c_strlen(tp))
+      end
+    end
+    k += 1
+  end
+
+  if g_cfg.files_list_only
+    out_f = bytebuf_init(65536)
+    offs = g_file_offs
+    arena = g_path_arena.data
+    if offs != nil and arena != nil
+      fi2: Usize = 0
+      while fi2 < g_file_count
+        out_f.push_cstr(&arena[offs[fi2]])
+        out_f.push_byte(10)
+        fi2 += 1
+      end
+    end
+    out_f.flush_fd(1, nil)
+    out_f.destroy()
+    return 0
+  end
+
+  if !g_cfg.filename_explicit
+    g_cfg.show_filename = (g_file_count > 1 or has_dir)
+  end
+
+  if g_file_count == 0
+    return 1
+  end
+
+  # Determine thread count
+  nth = g_cfg.threads
+  if nth <= 0
+    nc = c_sysconf(sc_nproc_onln).to_i32
+    if nc < 1
+      nc = 1
+    end
+    if nc > 16
+      nc = 16
+    end
+    nth = nc
+  end
+  if nth.to_usize > g_file_count
+    nth = g_file_count.to_i32
+  end
+
+  if nth <= 1
+    _ = worker_entry(nil)
+  else
+    tids = StaticArray[U64, 32].zero()
+    if nth > 32
+      nth = 32
+    end
+    t: I32 = 0
+    while t < nth
+      _ = c_pthread_create(&tids[t], nil, &worker_entry, nil)
+      t += 1
+    end
+    t = 0
+    while t < nth
+      _ = c_pthread_join(tids[t], nil)
+      t += 1
+    end
+  end
+
+  if g_total_matches > 0
+    return 0
+  end
+  1
+end
