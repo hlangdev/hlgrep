@@ -19,7 +19,7 @@ Common flags: `-F`, `-i`, `-S`, `-w`, `-v`, `-c`, `-l`, `-n`, `-N`, `-H`, `-I`, 
 
 ## Build & Test
 
-Requires `hlc` (0.5.1+):
+Requires `hlc`:
 
 ```sh
 make build
